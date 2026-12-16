@@ -1030,6 +1030,9 @@ func splitTopLevelCommas(s string) []string {
 }
 
 func lastResortToolConvert(s string, acts *[]RepairAction) (string, bool) {
+	if v, ok := tryConvertMarkupToolCall(s, acts); ok {
+		return v, true
+	}
 	if v, ok := tryConvertXMLAttrCall(s, acts); ok {
 		return v, true
 	}

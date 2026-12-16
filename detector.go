@@ -14,6 +14,7 @@ type artifactReport struct {
 	hasWithLines     bool
 	hasStringified   bool
 	hasToolWrapper   bool
+	hasMarkupCall    bool
 	hasTemplateBleed bool
 	hasCodeFence     bool
 	hasPreamble      bool
@@ -46,12 +47,13 @@ func detect(raw string) artifactReport {
 	rep.hasOpenThink = containsAny(lower, "<think", "<reasoning", "<reflection")
 	rep.hasCloseThink = containsAny(lower, "</think", "</reasoning", "</reflection")
 	rep.hasFuncCall = funcCallFullRe.MatchString(strings.TrimSpace(raw))
-	hasLoose := funcCallArgsRe.MatchString(raw)
+	hasLoose := strings.Contains(raw, "(") && funcCallArgsRe.MatchString(raw)
 	rep.hasLooseCall = hasLoose && !rep.hasFuncCall
-	rep.hasWithLines = withLinesRe.MatchString(raw)
+	rep.hasWithLines = strings.Contains(raw, "with") && withLinesRe.MatchString(raw)
 	rep.hasStringified = strings.Contains(raw, `"{`)
 	rep.hasToolWrapper = containsAny(lower, "<tool_call", "</tool_call", "<function_call", "</function_call")
 	rep.hasTemplateBleed = strings.Contains(lower, "<|")
+	rep.hasMarkupCall = containsAny(raw, "<function=", "invoke name=", "<arg_key>", "<SQML", "<SQLM", "SQML｜", "DSML｜")
 	rep.hasCodeFence = strings.Contains(raw, "```") || strings.Contains(raw, "~~~")
 	rep.hasBoxDrawing = strings.ContainsAny(raw, "╭╮╰╯│┌┐└┘├┤┬┴┼━═")
 	rep.hasCR = strings.Contains(raw, "\r")

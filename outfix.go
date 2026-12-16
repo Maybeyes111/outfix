@@ -55,7 +55,11 @@ func (p *Processor) Process(input string) (res Result, err error) {
 	if p.opts.StripReasoning {
 		out = st.stripReasoning(out)
 	}
-	out = st.stripToolWrappers(out)
+	if conv, ok := tryConvertMarkupToolCall(out, &acts); ok {
+		out = conv
+	} else {
+		out = st.stripToolWrappers(out)
+	}
 	out = st.stripFences(out)
 	out = st.stripBoxLines(out)
 
@@ -160,7 +164,7 @@ func (p *Processor) fastPath(rep artifactReport, input string) bool {
 		}
 	}
 	if rep.hasOpenThink || rep.hasCloseThink || rep.hasFuncCall || rep.hasLooseCall || rep.hasWithLines || rep.hasStringified ||
-		rep.hasToolWrapper || rep.hasTemplateBleed || rep.hasCodeFence || rep.hasBoxDrawing ||
+		rep.hasToolWrapper || rep.hasMarkupCall || rep.hasTemplateBleed || rep.hasCodeFence || rep.hasBoxDrawing ||
 		rep.hasPreamble || rep.hasTail || rep.malformedJSON || rep.hasUnicodeEsc || rep.hasCR {
 		return false
 	}
