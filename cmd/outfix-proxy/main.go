@@ -265,6 +265,23 @@ func (p *proxy) serveCleanedSSEAnthropic(w http.ResponseWriter, resp *http.Respo
 	}
 }
 
+// openAIToolCalls renders recovered leaked calls in OpenAI tool_calls shape.
+func openAIToolCalls(rep *outfix.ToolCallLeakReport) []map[string]any {
+	out := make([]map[string]any, len(rep.Calls))
+	for i, c := range rep.Calls {
+		out[i] = map[string]any{
+			"index": i,
+			"id":    fmt.Sprintf("call_outfix_%d", i),
+			"type":  "function",
+			"function": map[string]any{
+				"name":      c.Name,
+				"arguments": c.ArgumentsString(),
+			},
+		}
+	}
+	return out
+}
+
 func (p *proxy) serveCleanedJSON(w http.ResponseWriter, resp *http.Response) {
 	rawBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -272,8 +289,16 @@ func (p *proxy) serveCleanedJSON(w http.ResponseWriter, resp *http.Response) {
 		return
 	}
 
-	var cr chatResponse
-	if json.Unmarshal(rawBody, &cr) != nil || len(cr.Choices) == 0 || cr.Error != nil {
+	// Map-based so unknown upstream fields (id, usage, ...) survive.
+	var top map[string]any
+	if json.Unmarshal(rawBody, &top) != nil {
+		copyHeaders(w, resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		w.Write(rawBody)
+		return
+	}
+	choices, ok := top["choices"].([]any)
+	if !ok || len(choices) == 0 || top["error"] != nil {
 		copyHeaders(w, resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		w.Write(rawBody)
@@ -281,32 +306,39 @@ func (p *proxy) serveCleanedJSON(w http.ResponseWriter, resp *http.Response) {
 	}
 
 	cleanedAny := false
-	for i := range cr.Choices {
-		msg := &cr.Choices[i].Message
-		content := msg.Content
-		if strings.TrimSpace(content) == "" && msg.ReasoningContent != "" {
+	for _, chAny := range choices {
+		ch, ok := chAny.(map[string]any)
+		if !ok {
 			continue
 		}
-		opts := outfix.Options{
-			StripReasoning: true,
-			RepairJSON:     true,
-			RepairXML:      true,
-			ModelHint:      p.hint,
+		msg, ok := ch["message"].(map[string]any)
+		if !ok {
+			continue
 		}
-		res, perr := outfix.New(opts).Process(content)
-		if perr == nil && res.Cleaned {
-			msg.Content = res.Output
+		content, _ := msg["content"].(string)
+		if strings.TrimSpace(content) == "" {
+			continue
+		}
+		_, hasToolCalls := msg["tool_calls"].([]any)
+		finishReason, _ := ch["finish_reason"].(string)
+		// Leak check before generic cleaning: Process would turn the
+		// markup into JSON text, which the harness still would not run.
+		if rep, leaked := outfix.DetectToolCallLeak(content, hasToolCalls, finishReason); leaked {
+			log.Printf("[outfix] WARNING %v; rebuilt as tool_calls", rep)
+			msg["content"] = rep.RemainingText
+			msg["tool_calls"] = openAIToolCalls(rep)
+			ch["finish_reason"] = "tool_calls"
 			cleanedAny = true
-			if p.verbose {
-				for _, a := range res.Repairs {
-					log.Printf("[outfix] %s: %s", a.Type, a.Description)
-				}
-			}
+			continue
+		}
+		if v, changed := cleanTextWith(p, content); changed {
+			msg["content"] = v
+			cleanedAny = true
 		}
 	}
 	out := rawBody
 	if cleanedAny {
-		if nb, err := json.Marshal(&cr); err == nil {
+		if nb, err := json.Marshal(&top); err == nil {
 			out = nb
 		}
 	}
@@ -323,8 +355,9 @@ type sseChunk struct {
 	Choices []struct {
 		Index int `json:"index"`
 		Delta struct {
-			Role    string `json:"role,omitempty"`
-			Content string `json:"content,omitempty"`
+			Role      string          `json:"role,omitempty"`
+			Content   string          `json:"content,omitempty"`
+			ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
@@ -356,6 +389,7 @@ func (p *proxy) serveCleanedSSE(w http.ResponseWriter, resp *http.Response) {
 	}
 
 	var acc strings.Builder
+	sawToolCalls := false
 	overflow := false
 	firstMeta := &sseChunk{}
 	haveMeta := false
@@ -393,6 +427,9 @@ func (p *proxy) serveCleanedSSE(w http.ResponseWriter, resp *http.Response) {
 			haveMeta = true
 		}
 		c := ch.Choices[0]
+		if len(c.Delta.ToolCalls) > 0 && string(c.Delta.ToolCalls) != "null" {
+			sawToolCalls = true
+		}
 		acc.WriteString(c.Delta.Content)
 		if c.FinishReason != nil && *c.FinishReason != "" {
 			finish = *c.FinishReason
@@ -418,6 +455,11 @@ func (p *proxy) serveCleanedSSE(w http.ResponseWriter, resp *http.Response) {
 	}
 
 	if overflow {
+		// Chunks already went out verbatim; rewriting is impossible here,
+		// but still surface the leak in the log.
+		if rep, leaked := outfix.DetectToolCallLeak(acc.String(), sawToolCalls, finish); leaked {
+			log.Printf("[outfix] WARNING %v; stream overflowed buffer, markup already sent as text", rep)
+		}
 		if finish != "" {
 			fr := finish
 			emit(map[string]any{
@@ -429,6 +471,41 @@ func (p *proxy) serveCleanedSSE(w http.ResponseWriter, resp *http.Response) {
 				}},
 			})
 		}
+		io.WriteString(w, "data: [DONE]\n\n")
+		if canFlush {
+			flusher.Flush()
+		}
+		return
+	}
+
+	if rep, leaked := outfix.DetectToolCallLeak(acc.String(), sawToolCalls, finish); leaked {
+		log.Printf("[outfix] WARNING %v; rebuilt as tool_calls", rep)
+		if rep.RemainingText != "" {
+			emit(map[string]any{
+				"id": firstMeta.ID, "object": firstMeta.Object, "model": firstMeta.Model,
+				"choices": []map[string]any{{
+					"index":         0,
+					"delta":         map[string]any{"role": "assistant", "content": rep.RemainingText},
+					"finish_reason": nil,
+				}},
+			})
+		}
+		emit(map[string]any{
+			"id": firstMeta.ID, "object": firstMeta.Object, "model": firstMeta.Model,
+			"choices": []map[string]any{{
+				"index":         0,
+				"delta":         map[string]any{"role": "assistant", "tool_calls": openAIToolCalls(rep)},
+				"finish_reason": nil,
+			}},
+		})
+		emit(map[string]any{
+			"id": firstMeta.ID, "object": firstMeta.Object, "model": firstMeta.Model,
+			"choices": []map[string]any{{
+				"index":         0,
+				"delta":         map[string]any{},
+				"finish_reason": "tool_calls",
+			}},
+		})
 		io.WriteString(w, "data: [DONE]\n\n")
 		if canFlush {
 			flusher.Flush()

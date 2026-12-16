@@ -1,14 +1,31 @@
-# outfix
+# outfix — LLM output repair: malformed JSON fix & tool call parser
 
 [![CI](https://github.com/Maybeyes111/outfix/actions/workflows/ci.yml/badge.svg)](https://github.com/Maybeyes111/outfix/actions/workflows/ci.yml)
 
-**Clean malformed / polluted LLM output before it hits your application logic.**
+**Your model said the right thing in the wrong format. outfix fixes the format.**
 
-`outfix` is a Go library that repairs the messy things language models —
-especially Chinese open models like **Qwen, DeepSeek, and GLM** — wrap around
-(or mangle inside) their answers: reasoning blocks, code fences, tool-call
-wrappers, chat-template bleed, chatty preambles/postambles, box-drawing
-decoration, Python literals, truncated JSON, and more.
+`outfix` is a zero-dependency Go library (plus Python/JavaScript ports and an
+OpenAI-compatible cleaning proxy) that repairs malformed LLM output before it
+hits your application logic: broken JSON, reasoning blocks, code fences,
+chat-template bleed, and — the fun one — **tool calls that leak as plain text
+markup instead of structured `tool_calls`**, so your harness (OpenCode,
+Claude Code, Hermes, your own agent loop) displays them instead of running
+them.
+
+```text
+model:  I'll check.
+        <SQML><invoke name="get_weather"><parameter name="city">Jakarta</parameter>
+        <parameter name="days">3</parameter></invoke></SQML>
+harness: *shows that as chat text, runs nothing, loop stalls* 😭
+
+outfix-proxy: detects the leak, rebuilds it as a real tool call 👇
+{"tool_calls":[{"id":"call_outfix_0","type":"function",
+  "function":{"name":"get_weather","arguments":"{\"city\":\"Jakarta\",\"days\":3}"}}],
+ "finish_reason":"tool_calls"}
+```
+
+No yelling at the model required. (Though "woi, bikin command yang bener"
+also works surprisingly often.)
 
 Zero external dependencies. Stdlib only. Thread-safe. Never panics.
 
@@ -44,6 +61,55 @@ real-world failing samples are the single most valuable contribution right now.
 
 ---
 
+## Function calling leak? Markup tool call dialects
+
+Every model family invented its own on-the-wire tool call syntax, and every
+gateway occasionally fails to parse it — the call lands in `message.content`
+as raw markup with `finish_reason: "stop"` and no `tool_calls`. outfix
+recognizes the dialects and converts them to canonical
+`{"name": ..., "arguments": {...}}` JSON (an array when there are several):
+
+| Dialect | Leaked shape |
+|---|---|
+| Qwen XML tool call | `<tool_call><function=get_weather><parameter=city>Jakarta</parameter></function></tool_call>` (also bare, and with the `<` dropped) |
+| DeepSeek DSML | `<｜DSML｜invoke name="get_weather"><｜DSML｜parameter name="city" string="true">Jakarta</｜DSML｜parameter></｜DSML｜invoke>` |
+| SQML / SQLM-style invoke | `<SQML><invoke name="get_weather"><parameter name="city">Jakarta</parameter></invoke></SQML>` |
+| MiniMax / Claude invoke | `<function_calls><invoke name="get_weather"><parameter name="city">Jakarta</parameter></invoke></function_calls>` |
+| GLM arg pairs | `<tool_call>get_weather<arg_key>city</arg_key><arg_value>Jakarta</arg_value></tool_call>` |
+| Gemma special tokens | `<\|tool_call>call:get_weather{city:<\|"\|>Jakarta<\|"\|>}<tool_call\|>` |
+| Kimi section tokens | `<\|tool_call_begin\|>functions.get_weather:0<\|tool_call_argument_begin\|>{...}<\|tool_call_end\|>` |
+
+Parameter values are typed when they clearly are (`3` → number, `true` →
+bool, nested JSON stays JSON); `string="true"` forces a string.
+
+### Detect the leak, don't just clean it
+
+Cleaning markup into JSON *text* still leaves the harness with nothing to
+execute. `DetectToolCallLeak` tells you a call leaked, in which dialect, and
+what it was trying to call:
+
+```go
+rep, leaked := outfix.DetectToolCallLeak(content, hasToolCalls, finishReason)
+if leaked {
+    log.Printf("WARNING %v", rep)
+    // outfix: tool call leaked as sqml markup text instead of structured
+    // tool_calls (finish_reason="stop", calls=get_weather); harness would
+    // display it as plain text and never execute it
+    for _, c := range rep.Calls {
+        _ = c.Name               // "get_weather"
+        _ = c.ArgumentsString()  // {"city":"Jakarta","days":3}
+    }
+    _ = rep.RemainingText        // prose around the call, e.g. "I'll check."
+}
+```
+
+It deliberately does **not** flag: responses that already carry real
+`tool_calls`, prose that merely mentions tags, markup quoted inside code
+fences, or explanatory text ("example:", "contoh", ...) discussing the
+format. Short prose around a leaked call is preserved in `RemainingText`.
+
+---
+
 ## Universal: use it from anywhere
 
 | Language | How | Status |
@@ -57,19 +123,22 @@ real-world failing samples are the single most valuable contribution right now.
 The Python and JavaScript ports are line-for-line ports of the Go pipeline and
 are validated against the same live-model corpus (`testdata/live/`). Action
 type strings are identical across languages, so audit trails match.
+(Note: the markup-dialect converter and leak detector above are Go-first;
+the ports have not caught up yet.)
 
-## Cleaning proxy for chat gateways (Hermes Agent, Telegram bots)
+## OpenAI proxy for chat gateways (OpenCode, Hermes Agent, Telegram bots)
 
-Chat gateways like [Hermes Agent](https://github.com/NousResearch/hermes-agent)
-(Telegram/Discord messaging gateway) speak the OpenAI-compatible protocol.
-Instead of patching every bot, run **outfix-proxy** between your gateway and
-any OpenAI-compatible provider — every assistant message gets cleaned before
-it reaches the chat:
+Chat gateways and coding harnesses speak the OpenAI-compatible protocol.
+Instead of patching every client, run **outfix-proxy** between your harness
+and any OpenAI-compatible provider — every assistant message gets cleaned,
+and leaked markup tool calls get **rebuilt as structured `tool_calls`**
+(JSON and SSE streaming alike, even when the markup is split across chunks)
+before they reach the client:
 
 ```bash
 go install github.com/Maybeyes111/outfix/cmd/outfix-proxy@latest
 
-# sit between Hermes and your router/provider
+# sit between your harness and your router/provider
 outfix-proxy -listen :8643 \
              -upstream http://localhost:20128/v1 \
              -model deepseek -verbose
@@ -89,7 +158,8 @@ Telegram users now see `{"result": 42}` instead of
 `</think>Sure!\n```json\n{"result": 42}`. Both non-streaming JSON **and**
 SSE streaming responses are cleaned — streamed deltas are buffered and
 flushed as one clean payload at `finish_reason` (see `-stream-mode` /
-`-max-stream-buffer`).
+`-max-stream-buffer`). Upstream fields (`id`, `usage`, ...) survive the
+rewrite; real `tool_calls` are never touched.
 
 ## Install
 
@@ -99,7 +169,7 @@ go get github.com/Maybeyes111/outfix
 
 Requires Go 1.21+.
 
-## Quick start
+## Quick start: structured output repair
 
 ```go
 clean, err := outfix.Fix(raw)
@@ -164,6 +234,7 @@ json.Unmarshal([]byte(res.Output), &v)
 | Reasoning blocks | `<think>...</think>` | `stripped_think_block` |
 | Orphan close tag | leading `</think>` | `stripped_orphan_close_tag` |
 | Tool-call wrappers | `<tool_call>{...}</tool_call>` | `unwrapped_tool_call` |
+| Markup tool-call dialects | Qwen XML / DSML / SQML / GLM / Gemma / Kimi (above) | `converted_function_call` |
 | Chat template bleed | `<\|im_start\|>assistant` | `stripped_chat_template` |
 | Code fences | ```` ```json ... ``` ```` / `~~~` | `stripped_code_fence` |
 | Preamble | `Sure! Here is your JSON:` | `removed_preamble` |
@@ -211,7 +282,9 @@ Cleaned output goes to stdout; audit trail goes to stderr.
   input back with `ErrRepairFailed`, plus the audit trail of what was tried.
 - **Thread-safe** — a `Processor` holds no mutable state; share it freely.
 - **Fast** — full pipeline runs well under 1 ms for inputs under 4 KB
-  (see `BenchmarkProcess4KB`).
+  (see `BenchmarkProcess4KB`); detector regexes are gated behind cheap
+  substring checks, which made the 4 KB benchmark ~3.5× faster
+  (~420µs → ~120µs/op) with identical output.
 
 ## Limitations
 
@@ -221,6 +294,12 @@ Cleaned output goes to stdout; audit trail goes to stderr.
   Qwen/DeepSeek heuristics; GLM is currently indistinguishable from generic.
 - XML repair targets fragments and common bleed patterns, not full documents
   with namespaces/DTD validation.
+- Leak detection is conservative by design: a leaked call buried in long
+  prose (>240 chars around it) is not flagged, to avoid false positives on
+  text that discusses tool-call formats. Hermes-style
+  `<tool_call>{"name":...}</tool_call>` JSON leaks are not detected yet, and
+  the proxy's Anthropic `/messages` path cleans text but does not rebuild
+  `tool_use` blocks yet.
 
 ## Contributing
 
@@ -250,6 +329,13 @@ node ports/javascript/radical_check.mjs # js:      300/300 identical to Go
 
 ## FAQ (things people actually ask)
 
+**My tool call shows up as text in OpenCode / my harness instead of running.**
+That's a function calling leak: the gateway failed to parse the model's
+native markup (Qwen XML, DeepSeek DSML, SQML-style invoke, ...) and put it in
+`content` with no `tool_calls`. Run outfix-proxy in front of the provider —
+it detects the leak and rebuilds structured `tool_calls` — or call
+`DetectToolCallLeak` yourself.
+
 **How do I remove `<think>` reasoning blocks from Qwen / DeepSeek output?**
 `outfix.Fix(raw)` strips paired, nested, case-variant, and orphan `<think>` /
 `<reasoning>` / `<reflection>` blocks automatically.
@@ -261,8 +347,9 @@ and even completes partial literals (`tru` → `true`) at depth 3.
 **The model wrote a function call as text (`get_weather(city="X")`) instead of
 calling the tool.**
 outfix converts prose/Python-style invocations, object-argument calls,
-XML-attribute calls (`<tool k="v"/>`), and `name with key=value` lines into
-standard tool-call JSON — single call or array.
+XML-attribute calls (`<tool k="v"/>`), markup dialects (Qwen XML, DSML,
+SQML, GLM, Gemma, Kimi), and `name with key=value` lines into standard
+tool-call JSON — single call or array.
 
 **My JSON is valid but arguments arrived as a string.**
 At depth 3, stringified JSON values (`"arguments": "{...}"`) are inlined into
@@ -280,7 +367,7 @@ answers without touching surrounding content.
 
 ---
 
-## Multi-turn agent loops (harnesses like Claude Code, opencode, Hermes)
+## Multi-turn agent loops (harnesses like Claude Code, OpenCode, Hermes)
 
 Harnesses are **multi-turn**: assistant output gets appended to context and the
 next turn imitates whatever it saw. Three rules keep that safe:
@@ -306,7 +393,7 @@ Same API exists in the Python (`Session.process_turn`) and JavaScript
 (`Session.processTurn`) ports. See `examples/multi-turn` for a runnable
 mini-harness with realistic model reasoning.
 
-Ready-made recipes for popular harnesses — opencode (custom provider),
+Ready-made recipes for popular harnesses — OpenCode (custom provider),
 Claude Code (PostToolUse hook script), Hermes Agent (provider swap) — are in
 [INTEGRATIONS.md](INTEGRATIONS.md), each checked against upstream docs.
 

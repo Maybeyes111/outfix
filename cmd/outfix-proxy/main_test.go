@@ -250,3 +250,124 @@ func TestProxyPassesThroughErrors(t *testing.T) {
 		t.Fatalf("status=%d want 503", resp.StatusCode)
 	}
 }
+
+func TestProxyRebuildsLeakedToolCallJSON(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"chatcmpl-9","model":"subq-savant-1.4","usage":{"total_tokens":42},
+			"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant",
+			"content":"I'll check.\n<SQML><invoke name=\"get_weather\"><parameter name=\"city\">Jakarta</parameter><parameter name=\"days\">3</parameter></invoke></SQML>"}}]}`)
+	}))
+	defer up.Close()
+	pr := testProxy(t, up.URL)
+	srv := httptest.NewServer(pr)
+	defer srv.Close()
+	resp, err := srv.Client().Post(srv.URL+"/v1/chat/completions", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got struct {
+		ID    string `json:"id"`
+		Usage struct {
+			TotalTokens int `json:"total_tokens"`
+		} `json:"usage"`
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content   string `json:"content"`
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Type     string `json:"type"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != "chatcmpl-9" || got.Usage.TotalTokens != 42 {
+		t.Fatalf("upstream fields lost: %+v", got)
+	}
+	ch := got.Choices[0]
+	if ch.FinishReason != "tool_calls" {
+		t.Fatalf("finish_reason=%q", ch.FinishReason)
+	}
+	if ch.Message.Content != "I'll check." {
+		t.Fatalf("content=%q", ch.Message.Content)
+	}
+	if len(ch.Message.ToolCalls) != 1 {
+		t.Fatalf("tool_calls=%+v", ch.Message.ToolCalls)
+	}
+	tc := ch.Message.ToolCalls[0]
+	if tc.ID != "call_outfix_0" || tc.Type != "function" || tc.Function.Name != "get_weather" {
+		t.Fatalf("tool_call=%+v", tc)
+	}
+	var args map[string]any
+	if json.Unmarshal([]byte(tc.Function.Arguments), &args) != nil || args["city"] != "Jakarta" || args["days"] != float64(3) {
+		t.Fatalf("arguments=%q", tc.Function.Arguments)
+	}
+}
+
+func TestProxyLeavesRealToolCallsAlone(t *testing.T) {
+	body := `{"id":"c1","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"<tool_call><function=get_weather><parameter=city>Jakarta</parameter></function></tool_call>","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Jakarta\"}"}}]}}]}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, body)
+	}))
+	defer up.Close()
+	pr := testProxy(t, up.URL)
+	srv := httptest.NewServer(pr)
+	defer srv.Close()
+	resp, err := srv.Client().Post(srv.URL+"/v1/chat/completions", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(b), `"id":"call_1"`) || strings.Contains(string(b), "call_outfix") {
+		t.Fatalf("real tool_calls mangled: %s", b)
+	}
+}
+
+func TestProxyRebuildsLeakedToolCallSSE(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"<tool_call><function=get_wea"},"finish_reason":null}]}`,
+		``,
+		`data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"ther><parameter=city>Jakarta</parameter></function></tool_call>"},"finish_reason":null}]}`,
+		``,
+		`data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sse)
+	}))
+	defer up.Close()
+	pr := testProxy(t, up.URL)
+	pr.streamMode = "clean"
+	pr.maxStream = 1 << 16
+	srv := httptest.NewServer(pr)
+	defer srv.Close()
+	resp, err := srv.Client().Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	out := string(b)
+	for _, want := range []string{`"tool_calls"`, `"call_outfix_0"`, `"get_weather"`, `"finish_reason":"tool_calls"`, "[DONE]"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %s in SSE out=%s", want, out)
+		}
+	}
+	if strings.Contains(out, "<function=") {
+		t.Fatalf("markup leaked as text: %s", out)
+	}
+}
